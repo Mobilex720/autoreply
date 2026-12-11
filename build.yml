@@ -1,0 +1,441 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Create project files
+        run: |
+          set -e
+          mkdir -p app/src/main/java/com/example/autoreply app/src/main/res/xml app/src/main/res/values
+          cat > settings.gradle.kts <<'EOF_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "AutoReply"
+          include(":app")
+          EOF_FILE
+          cat > build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          cat > gradle.properties <<'EOF_FILE'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF_FILE
+          cat > app/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.autoreply"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.autoreply"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+          }
+          EOF_FILE
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <queries>
+                  <package android:name="com.whatsapp" />
+                  <package android:name="com.whatsapp.w4b" />
+              </queries>
+              <application
+                  android:allowBackup="false"
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.DeviceDefault.Light">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".WaListener"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.service.notification.NotificationListenerService" />
+                      </intent-filter>
+                  </service>
+                  <service
+                      android:name=".WaAccess"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/access_config" />
+                  </service>
+                  <provider
+                      android:name="androidx.core.content.FileProvider"
+                      android:authorities="${applicationId}.fp"
+                      android:exported="false"
+                      android:grantUriPermissions="true">
+                      <meta-data
+                          android:name="android.support.FILE_PROVIDER_PATHS"
+                          android:resource="@xml/file_paths" />
+                  </provider>
+              </application>
+          </manifest>
+          EOF_FILE
+          cat > app/src/main/res/values/strings.xml <<'EOF_FILE'
+          <resources>
+              <string name="app_name">Auto Reply</string>
+              <string name="acc_desc">Used only to tap Send in WhatsApp when sending an image reply.</string>
+          </resources>
+          EOF_FILE
+          cat > app/src/main/res/xml/file_paths.xml <<'EOF_FILE'
+          <paths>
+              <files-path name="img" path="images/" />
+          </paths>
+          EOF_FILE
+          cat > app/src/main/res/xml/access_config.xml <<'EOF_FILE'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagReportViewIds"
+              android:canRetrieveWindowContent="true"
+              android:notificationTimeout="250"
+              android:packageNames="com.whatsapp,com.whatsapp.w4b"
+              android:description="@string/acc_desc" />
+          EOF_FILE
+          cat > app/src/main/java/com/example/autoreply/Store.kt <<'EOF_FILE'
+          package com.example.autoreply
+
+          import android.content.Context
+          import org.json.JSONArray
+          import org.json.JSONObject
+
+          // match: 0 contains (comma separated words), 1 exact, 2 regex, 3 any message
+          data class Rule(val trigger: String, val reply: String, val match: Int, val delaySec: Int, val image: String?)
+
+          object Store {
+              private fun sp(c: Context) = c.getSharedPreferences("ar", Context.MODE_PRIVATE)
+              fun enabled(c: Context) = sp(c).getBoolean("on", true)
+              fun setEnabled(c: Context, v: Boolean) = sp(c).edit().putBoolean("on", v).apply()
+
+              fun load(c: Context): MutableList<Rule> {
+                  val out = mutableListOf<Rule>()
+                  val arr = JSONArray(sp(c).getString("rules", "[]"))
+                  for (i in 0 until arr.length()) {
+                      val o = arr.getJSONObject(i)
+                      out.add(Rule(o.getString("t"), o.getString("r"), o.getInt("m"), o.getInt("d"),
+                          if (o.isNull("i")) null else o.getString("i")))
+                  }
+                  return out
+              }
+
+              fun save(c: Context, l: List<Rule>) {
+                  val arr = JSONArray()
+                  l.forEach {
+                      arr.put(JSONObject().put("t", it.trigger).put("r", it.reply).put("m", it.match)
+                          .put("d", it.delaySec).put("i", it.image ?: JSONObject.NULL))
+                  }
+                  sp(c).edit().putString("rules", arr.toString()).apply()
+              }
+
+              // first matching rule wins, so keep "any message" rules at the end
+              fun find(c: Context, msg: String): Rule? {
+                  val m = msg.trim()
+                  return load(c).firstOrNull { r ->
+                      when (r.match) {
+                          0 -> r.trigger.split(",").any { it.isNotBlank() && m.contains(it.trim(), true) }
+                          1 -> m.equals(r.trigger.trim(), true)
+                          2 -> try { Regex(r.trigger, RegexOption.IGNORE_CASE).containsMatchIn(m) } catch (e: Exception) { false }
+                          else -> true
+                      }
+                  }
+              }
+          }
+          EOF_FILE
+          cat > app/src/main/java/com/example/autoreply/WaListener.kt <<'EOF_FILE'
+          package com.example.autoreply
+
+          import android.app.Notification
+          import android.app.RemoteInput
+          import android.content.Intent
+          import android.os.Bundle
+          import android.os.Handler
+          import android.service.notification.NotificationListenerService
+          import android.service.notification.StatusBarNotification
+
+          class WaListener : NotificationListenerService() {
+              private val seen = HashMap<String, Long>()
+              private val lastSent = HashMap<String, String>()
+
+              override fun onNotificationPosted(sbn: StatusBarNotification) {
+                  if (!Store.enabled(this)) return
+                  val pkg = sbn.packageName
+                  if (pkg != "com.whatsapp" && pkg != "com.whatsapp.w4b") return
+                  val n = sbn.notification
+                  if ((n.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+                  val ex = n.extras
+                  if (ex.getBoolean("android.isGroupConversation")) return
+                  val title = ex.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: return
+                  val text = ex.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: return
+                  if (Regex("\\d+ new messages.*").matches(text)) return
+                  if (lastSent[title] != null && text.contains(lastSent[title]!!.take(30))) return
+                  val act = n.actions?.firstOrNull { it.remoteInputs != null && it.remoteInputs.isNotEmpty() } ?: return
+                  val rule = Store.find(this, text) ?: return
+
+                  val key = "$title|$text"
+                  val now = System.currentTimeMillis()
+                  if (now - (seen[key] ?: 0L) < 60000) return
+                  seen[key] = now
+                  lastSent[title] = rule.reply
+
+                  Handler(mainLooper).postDelayed({
+                      if (rule.reply.isNotBlank()) sendText(act, rule.reply)
+                      if (rule.image != null) {
+                          Handler(mainLooper).postDelayed({ ImageSender.start(this, pkg, title, rule.image) }, 2500)
+                      }
+                  }, rule.delaySec * 1000L)
+              }
+
+              private fun sendText(a: Notification.Action, msg: String) {
+                  val ri = a.remoteInputs
+                  val i = Intent()
+                  val b = Bundle()
+                  ri.forEach { b.putCharSequence(it.resultKey, msg) }
+                  RemoteInput.addResultsToIntent(ri, i, b)
+                  try { a.actionIntent.send(this, 0, i) } catch (e: Exception) { }
+              }
+          }
+          EOF_FILE
+          cat > app/src/main/java/com/example/autoreply/ImageSender.kt <<'EOF_FILE'
+          package com.example.autoreply
+
+          import android.content.Context
+          import android.content.Intent
+          import androidx.core.content.FileProvider
+          import java.io.File
+
+          object Pending {
+              @Volatile var contact: String? = null
+              @Volatile var until = 0L
+              @Volatile var clicks = 0
+              @Volatile var picked = false
+              @Volatile var lastClick = 0L
+          }
+
+          object ImageSender {
+              fun start(c: Context, pkg: String, contact: String, path: String) {
+                  val f = File(path)
+                  if (!f.exists()) return
+                  val uri = FileProvider.getUriForFile(c, c.packageName + ".fp", f)
+                  c.grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  Pending.contact = contact
+                  Pending.until = System.currentTimeMillis() + 25000
+                  Pending.clicks = 0
+                  Pending.picked = false
+                  val i = Intent(Intent.ACTION_SEND).apply {
+                      type = "image/*"
+                      putExtra(Intent.EXTRA_STREAM, uri)
+                      setPackage(pkg)
+                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  }
+                  try { c.startActivity(i) } catch (e: Exception) { Pending.contact = null }
+              }
+          }
+          EOF_FILE
+          cat > app/src/main/java/com/example/autoreply/WaAccess.kt <<'EOF_FILE'
+          package com.example.autoreply
+
+          import android.accessibilityservice.AccessibilityService
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+
+          class WaAccess : AccessibilityService() {
+              override fun onInterrupt() {}
+
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+                  val name = Pending.contact ?: return
+                  val now = System.currentTimeMillis()
+                  if (now > Pending.until) { Pending.contact = null; return }
+                  if (now - Pending.lastClick < 800) return
+                  val root = rootInActiveWindow ?: return
+
+                  if (!Pending.picked) {
+                      val node = root.findAccessibilityNodeInfosByText(name)
+                          .firstOrNull { it.text?.toString() == name } ?: return
+                      if (clickUp(node)) { Pending.picked = true; Pending.lastClick = now }
+                      return
+                  }
+                  val send = findSend(root) ?: return
+                  if (clickUp(send)) {
+                      Pending.lastClick = now
+                      Pending.clicks++
+                      if (Pending.clicks >= 2) Pending.contact = null
+                  }
+              }
+
+              private fun findSend(r: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+                  for (id in listOf("com.whatsapp:id/send", "com.whatsapp.w4b:id/send")) {
+                      r.findAccessibilityNodeInfosByViewId(id).firstOrNull()?.let { return it }
+                  }
+                  return r.findAccessibilityNodeInfosByText("Send").firstOrNull { it.isClickable }
+              }
+
+              private fun clickUp(n: AccessibilityNodeInfo?): Boolean {
+                  var x = n
+                  var d = 0
+                  while (x != null && d < 6) {
+                      if (x.isClickable) return x.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                      x = x.parent
+                      d++
+                  }
+                  return false
+              }
+          }
+          EOF_FILE
+          cat > app/src/main/java/com/example/autoreply/MainActivity.kt <<'EOF_FILE'
+          package com.example.autoreply
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.InputType
+          import android.widget.*
+          import java.io.File
+
+          class MainActivity : Activity() {
+              private lateinit var list: LinearLayout
+              private var pickedPath: String? = null
+              private var pickedLabel: TextView? = null
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val sv = ScrollView(this)
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 48, 32, 32) }
+                  sv.addView(root)
+                  setContentView(sv)
+
+                  fun btn(t: String, a: () -> Unit) {
+                      val bt = Button(this)
+                      bt.text = t
+                      bt.setOnClickListener { a() }
+                      root.addView(bt)
+                  }
+
+                  val sw = Switch(this)
+                  sw.text = "Auto reply ON"
+                  sw.isChecked = Store.enabled(this)
+                  sw.setOnCheckedChangeListener { _, v -> Store.setEnabled(this, v) }
+                  root.addView(sw)
+
+                  btn("1. Allow notification access") { startActivity(Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")) }
+                  btn("2. Turn on accessibility (for images)") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  btn("3. Allow display over other apps") {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  }
+                  btn("+ Add rule") { addDialog() }
+
+                  list = LinearLayout(this)
+                  list.orientation = LinearLayout.VERTICAL
+                  root.addView(list)
+                  refresh()
+              }
+
+              private fun refresh() {
+                  list.removeAllViews()
+                  val names = listOf("contains", "exact", "regex", "any")
+                  Store.load(this).forEachIndexed { i, r ->
+                      val tv = TextView(this)
+                      tv.text = "${i + 1}. [${names[r.match]}] ${r.trigger}\n-> ${r.reply}" +
+                          (if (r.image != null) "\n[image attached]" else "") +
+                          "  (delay ${r.delaySec}s)\n(tap to delete)"
+                      tv.setPadding(0, 24, 0, 24)
+                      tv.setOnClickListener {
+                          AlertDialog.Builder(this).setMessage("Delete this rule?")
+                              .setPositiveButton("Delete") { _, _ ->
+                                  val l = Store.load(this); l.removeAt(i); Store.save(this, l); refresh()
+                              }.setNegativeButton("Cancel", null).show()
+                      }
+                      list.addView(tv)
+                  }
+              }
+
+              private fun addDialog() {
+                  pickedPath = null
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+                  box.setPadding(40, 20, 40, 0)
+                  val trig = EditText(this); trig.hint = "When message has (words, comma separated)"
+                  val rep = EditText(this); rep.hint = "Reply text"
+                  val del = EditText(this); del.hint = "Delay seconds (0)"; del.inputType = InputType.TYPE_CLASS_NUMBER
+                  val type = Spinner(this)
+                  type.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
+                      listOf("Contains", "Exact", "Regex", "Any message"))
+                  val pick = Button(this)
+                  pick.text = "Attach image (optional)"
+                  pick.setOnClickListener { startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).setType("image/*"), 7) }
+                  val lbl = TextView(this)
+                  pickedLabel = lbl
+                  for (v in listOf(trig, rep, type, del, pick, lbl)) box.addView(v)
+
+                  AlertDialog.Builder(this).setTitle("New rule").setView(box)
+                      .setPositiveButton("Save") { _, _ ->
+                          val l = Store.load(this)
+                          l.add(Rule(trig.text.toString(), rep.text.toString(), type.selectedItemPosition,
+                              del.text.toString().toIntOrNull() ?: 0, pickedPath))
+                          Store.save(this, l)
+                          refresh()
+                      }.setNegativeButton("Cancel", null).show()
+              }
+
+              @Deprecated("simple picker")
+              override fun onActivityResult(rq: Int, rc: Int, d: Intent?) {
+                  super.onActivityResult(rq, rc, d)
+                  val u = d?.data
+                  if (rq == 7 && rc == RESULT_OK && u != null) {
+                      val dir = File(filesDir, "images"); dir.mkdirs()
+                      val f = File(dir, "img_" + System.currentTimeMillis() + ".jpg")
+                      contentResolver.openInputStream(u)?.use { i -> f.outputStream().use { o -> i.copyTo(o) } }
+                      pickedPath = f.absolutePath
+                      pickedLabel?.text = "Image added"
+                  }
+              }
+          }
+          EOF_FILE
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AutoReply-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
